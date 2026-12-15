@@ -23,12 +23,12 @@ jobs:
           EOF
           cat > build.gradle.kts <<'EOF'
           plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.0" apply false
           }
           EOF
           cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2g
+          org.gradle.jvmargs=-Xmx3g
           android.useAndroidX=true
           EOF
           cat > app/build.gradle.kts <<'EOF'
@@ -38,19 +38,24 @@ jobs:
           }
           android {
               namespace = "com.raya.ai"
-              compileSdk = 34
+              compileSdk = 35
               defaultConfig {
                   applicationId = "com.raya.chat"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.1"
+                  versionCode = 2
+                  versionName = "0.2"
+                  ndk { abiFilters += "arm64-v8a" }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -60,7 +65,10 @@ jobs:
                   android:icon="@drawable/ic_launcher"
                   android:supportsRtl="true"
                   android:theme="@android:style/Theme.Material.NoActionBar">
-                  <activity android:name=".MainActivity" android:exported="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
@@ -83,26 +91,197 @@ jobs:
           package com.raya.ai
 
           import android.app.Activity
+          import android.content.Intent
           import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
           import android.os.Bundle
           import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.TextView
+          import dev.ffmpegkit.llama.Llama
+          import dev.ffmpegkit.llama.LlamaConfig
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.MainScope
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
 
           class MainActivity : Activity() {
+              private val scope = MainScope()
+              private val blue = Color.parseColor("#185FA5")
+              private val light = Color.parseColor("#E6F1FB")
+              private val dark = Color.parseColor("#0C447C")
+              private lateinit var list: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var input: EditText
+              private lateinit var send: Button
+              private var ask: (suspend (String) -> String)? = null
+              private val system = "تو «رایا» هستی، یک دستیار هوشمند آفلاین. به زبان کاربر و با فارسی ساده و روان جواب بده. در موضوعات عمومی، درسی، علمی، ریاضی و برنامه‌نویسی کمک کن. مسئله‌های ریاضی را مرحله‌به‌مرحله حل کن. اگر مطمئن نیستی، صادقانه بگو. جواب‌ها کوتاه و دقیق باشند، مگر کاربر توضیح بیشتر بخواهد."
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun bubble(text: String, mine: Boolean): TextView {
+                  val tv = TextView(this)
+                  tv.text = text
+                  tv.textSize = 16f
+                  tv.setTextColor(if (mine) light else dark)
+                  tv.setPadding(dp(12), dp(8), dp(12), dp(8))
+                  val bg = GradientDrawable()
+                  bg.cornerRadius = dp(14).toFloat()
+                  bg.setColor(if (mine) blue else light)
+                  tv.background = bg
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.setMargins(dp(10), dp(4), dp(10), dp(4))
+                  lp.gravity = if (mine) Gravity.START else Gravity.END
+                  tv.layoutParams = lp
+                  list.addView(tv)
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                  return tv
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val tv = TextView(this)
-                  tv.text = "سلام! من رایا هستم"
-                  tv.textSize = 28f
-                  tv.setTextColor(Color.parseColor("#E6F1FB"))
-                  tv.setBackgroundColor(Color.parseColor("#185FA5"))
-                  tv.gravity = Gravity.CENTER
-                  setContentView(tv)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  root.setBackgroundColor(Color.WHITE)
+
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.HORIZONTAL
+                  header.gravity = Gravity.CENTER_VERTICAL
+                  header.setBackgroundColor(blue)
+                  header.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  val title = TextView(this)
+                  title.text = "رایا"
+                  title.textSize = 22f
+                  title.setTextColor(light)
+                  header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  val pick = Button(this)
+                  pick.text = "انتخاب مدل"
+                  header.addView(pick)
+                  root.addView(header)
+
+                  scroll = ScrollView(this)
+                  list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  scroll.addView(list)
+                  root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.gravity = Gravity.CENTER_VERTICAL
+                  row.setPadding(dp(8), dp(8), dp(8), dp(8))
+                  input = EditText(this)
+                  input.hint = "پیام بنویس…"
+                  row.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  send = Button(this)
+                  send.text = "ارسال"
+                  row.addView(send)
+                  root.addView(row)
+                  setContentView(root)
+
+                  pick.setOnClickListener {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "*/*"
+                      startActivityForResult(i, 1)
+                  }
+
+                  send.setOnClickListener {
+                      val text = input.text.toString().trim()
+                      val f = ask
+                      if (text.isEmpty()) return@setOnClickListener
+                      if (f == null) {
+                          bubble("اول با دکمه‌ی «انتخاب مدل» یک مدل انتخاب کن.", false)
+                          return@setOnClickListener
+                      }
+                      input.setText("")
+                      bubble(text, true)
+                      val wait = bubble("در حال فکر کردن…", false)
+                      send.isEnabled = false
+                      scope.launch {
+                          val answer = try {
+                              withContext(Dispatchers.Default) { f(text) }
+                          } catch (e: Throwable) {
+                              "خطا: ${e.message}"
+                          }
+                          wait.text = answer.trim()
+                          send.isEnabled = true
+                      }
+                  }
+
+                  val saved = File(filesDir, "model.gguf")
+                  if (saved.exists()) {
+                      val note = bubble("در حال بارگذاری مدل ذخیره‌شده…", false)
+                      scope.launch {
+                          try {
+                              load(saved, note)
+                          } catch (e: Throwable) {
+                              note.text = "خطا: ${e.message}"
+                          }
+                      }
+                  } else {
+                      bubble("سلام! من رایا هستم. اول با دکمه‌ی «انتخاب مدل» یک فایل مدل (GGUF) انتخاب کن.", false)
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      val uri = data?.data ?: return
+                      copyAndLoad(uri)
+                  }
+              }
+
+              private fun copyAndLoad(uri: Uri) {
+                  val note = bubble("در حال آماده‌سازی مدل… ممکنه چند دقیقه طول بکشه.", false)
+                  scope.launch {
+                      try {
+                          val dest = File(filesDir, "model.gguf")
+                          withContext(Dispatchers.IO) {
+                              contentResolver.openInputStream(uri)!!.use { inp ->
+                                  dest.outputStream().use { out -> inp.copyTo(out, 1024 * 1024) }
+                              }
+                          }
+                          load(dest, note)
+                      } catch (e: Throwable) {
+                          note.text = "خطا: ${e.message}"
+                      }
+                  }
+              }
+
+              private suspend fun load(file: File, note: TextView) {
+                  note.text = "در حال بارگذاری مدل…"
+                  val model = withContext(Dispatchers.Default) {
+                      Llama.loadModel(
+                          modelPath = file.absolutePath,
+                          config = LlamaConfig(contextSize = 2048, threads = 4)
+                      )
+                  }
+                  ask = { q ->
+                      Llama.complete(model, prompt = q, systemPrompt = system, maxTokens = 512).text.toString()
+                  }
+                  note.text = "رایا آماده‌ست. سؤالت رو بپرس."
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  scope.cancel()
               }
           }
           EOF
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: raya-v1
+          name: raya-v2
           path: app/build/outputs/apk/debug/*.apk
